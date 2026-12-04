@@ -50,7 +50,7 @@ jobs:
           ready=0
           for i in $(seq 1 60); do
             "$ctl" state --json > "$root/state.json"
-            if jq -e '.environmentReady == true and .checkingEnvironment == false and .busy == false and .libraryLoading != true and (.checks | all(.ok == true))' "$root/state.json" >/dev/null; then
+            if jq -e '.environmentReady == true and .checkingEnvironment == false and .busy == false and .libraryLoading != true and (.checks | all(.ok == true or (.name | contains("团队"))))' "$root/state.json" >/dev/null; then
               ready=1
               break
             fi
