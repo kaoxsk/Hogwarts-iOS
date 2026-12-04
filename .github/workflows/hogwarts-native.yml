@@ -1,0 +1,177 @@
+name: Hogwarts Legacy native iOS build
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/hogwarts-native.yml'
+permissions:
+  contents: read
+concurrency:
+  group: hogwarts-native
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 180
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      ROOT: ${{ runner.temp }}/hogwarts-native
+    steps:
+      - name: Prepare Xcode and disk
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$ROOT"
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+          uname -m
+          df -h "$ROOT"
+          # The runner is disposable. Remove only unused Xcode installations.
+          for app in /Applications/Xcode_*.app; do
+            [ -d "$app" ] || continue
+            if [ "$app" != "/Applications/Xcode_27.2.app" ] && [ ! -L "$app" ]; then
+              sudo rm -rf "$app"
+            fi
+          done
+          xcrun --sdk iphoneos --show-sdk-version
+          if ! xcrun -sdk iphoneos metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk iphoneos metal --version
+          df -h "$ROOT"
+      - name: Install native build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          for formula in xcodegen zstd glslang 7zip; do
+            brew list --versions "$formula" >/dev/null 2>&1 || brew install "$formula"
+          done
+          python3 -m venv "$ROOT/venv"
+          "$ROOT/venv/bin/python" -m pip install lz4 'capstone>=5,<6' fonttools nsz zbic 'backports.zstd; python_version < "3.14"' gdown
+          git init "$ROOT/nxnative"
+          git -C "$ROOT/nxnative" remote add origin https://github.com/seedds/nxnative.git
+          git -C "$ROOT/nxnative" fetch --depth 1 origin 1603397c0361a7c5bae0a851a080393f36b84ba1
+          git -C "$ROOT/nxnative" checkout --detach FETCH_HEAD
+          git -C "$ROOT/nxnative" submodule update --init --recursive
+          test -f "$ROOT/nxnative/dm/games/0100F7E00C70E000/game.tsv"
+          "$ROOT/venv/bin/python" -c 'import platform,sys; assert platform.machine()=="arm64" and sys.version_info >= (3,12)'
+          df -h "$ROOT"
+      - name: Download supplied game files privately
+        env:
+          DRIVE_FOLDER_URL: ${{ secrets.DRIVE_FOLDER_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$ROOT/venv/bin/python" - <<'PY'
+          import os, pathlib, gdown
+          root = pathlib.Path(os.environ["ROOT"])
+          url = os.environ.get("DRIVE_FOLDER_URL")
+          if not url:
+              raise SystemExit("Missing DRIVE_FOLDER_URL.")
+          dst = root / "input"
+          dst.mkdir()
+          try:
+              result = gdown.download_folder(url=url, output=str(dst)+"/", quiet=True)
+          except Exception:
+              raise SystemExit("Drive download failed.")
+          if not result:
+              raise SystemExit("No files downloaded.")
+          paths = [p for p in dst.rglob("*") if p.is_file()]
+          keys = [p for p in paths if p.name.lower()=="prod.keys"]
+          games = [p for p in paths if p.suffix.lower() in {".nsp",".xci",".nsz",".xcz"}]
+          if len(keys)!=1 or not games:
+              raise SystemExit("Expected one prod.keys and Switch game packages.")
+          game_dir = root / "game"
+          game_dir.mkdir()
+          keys[0].rename(root/"prod.keys")
+          (root/"prod.keys").chmod(0o600)
+          for p in games:
+              target=game_dir/p.name
+              if target.exists():
+                  raise SystemExit("Duplicate game filename.")
+              p.rename(target)
+          print("Game packages downloaded:",len(games))
+          print("Package bytes:",sum(p.stat().st_size for p in game_dir.iterdir()))
+          PY
+          df -h "$ROOT"
+      - name: Recompile Hogwarts Legacy 1.0.5
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$ROOT/nxnative"
+          export PATH="$ROOT/venv/bin:$PATH"
+          mkdir -p "$ROOT/out"
+          python - <<'PY'
+          import os, pathlib, subprocess, json, re
+          root=pathlib.Path(os.environ["ROOT"])
+          cmd=["python","scripts/build_ipa_from_nsp.py",str(root/"game"),"-k",str(root/"prod.keys"),"--title-id","0100F7E00C70E000","--package","v327680","--platform","ios","--romfs","separate","--shader-files","--app-name","Hogwarts Legacy","--work-dir",str(root/"work"),"-o",str(root/"out/HogwartsLegacy.ipa"),"--progress","json"]
+          last=-1
+          with (root/"build.log").open("w") as log:
+              p=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors="replace",bufsize=1)
+              for line in p.stdout:
+                  log.write(line)
+                  log.flush()
+                  try: e=json.loads(line)
+                  except ValueError: continue
+                  if not isinstance(e,dict): continue
+                  ev=e.get("ev")
+                  name=str(e.get("name",""))
+                  if not re.fullmatch(r"[A-Za-z0-9 ._+/()&-]{1,100}",name): continue
+                  if ev=="stage":
+                      last=-1
+                      print("Stage:",e.get("k"),"/",e.get("n"),name,flush=True)
+                  elif ev=="progress" and isinstance(e.get("frac"),(int,float)):
+                      pct=int(e["frac"]*100)//10*10
+                      if pct>last:
+                          last=pct
+                          print(name, pct, "%",flush=True)
+                  elif ev=="stage_end":
+                      print("Stage finished:",name,"success" if e.get("ok") else "failed",flush=True)
+              code=p.wait()
+          if code:
+              data=(root/"build.log").read_text(errors="replace").lower()
+              for keyword in ["disk space","no space left","metal compiler","metal 4","missing modules","build mismatch","hash mismatch","shader translation","oodle","xcode","permission denied"]:
+                  if keyword in data: print("Diagnostic keyword:",keyword)
+              raise SystemExit("Native build failed; full log is retained only in this runner.")
+          PY
+          test -s "$ROOT/out/HogwartsLegacy.ipa"
+          test -s "$ROOT/work/extract/v327680/RomFS.img"
+          mv "$ROOT/work/extract/v327680/RomFS.img" "$ROOT/out/RomFS.img"
+          unzip -tq "$ROOT/out/HogwartsLegacy.ipa"
+          ls -lh "$ROOT/out"
+          # Remove disposable inputs and intermediates to make room for encrypted export.
+          rm -rf "$ROOT/input" "$ROOT/game" "$ROOT/work" "$ROOT/prod.keys"
+          df -h "$ROOT"
+      - name: Encrypt outputs before artifact upload
+        env:
+          EXPORT_PASSWORD: ${{ secrets.EXPORT_PASSWORD }}
+          DRIVE_FOLDER_URL: ${{ secrets.DRIVE_FOLDER_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          password="${EXPORT_PASSWORD:-$DRIVE_FOLDER_URL}"
+          test -n "$password"
+          mkdir -p "$ROOT/encrypted"
+          cd "$ROOT/out"
+          7zz a -t7z -mhe=on -mx=0 "-p$password" "$ROOT/encrypted/HogwartsLegacy-IPA.7z" HogwartsLegacy.ipa >/dev/null
+          rm HogwartsLegacy.ipa
+          7zz a -t7z -mhe=on -mx=0 "-p$password" "$ROOT/encrypted/HogwartsLegacy-RomFS.7z" RomFS.img >/dev/null
+          rm RomFS.img
+          echo "Encrypted archives ready. No unencrypted game files are uploaded."
+      - name: Upload encrypted IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: HogwartsLegacy-IPA-encrypted
+          path: ${{ runner.temp }}/hogwarts-native/encrypted/HogwartsLegacy-IPA.7z
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload encrypted RomFS
+        uses: actions/upload-artifact@v4
+        with:
+          name: HogwartsLegacy-RomFS-encrypted
+          path: ${{ runner.temp }}/hogwarts-native/encrypted/HogwartsLegacy-RomFS.7z
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
