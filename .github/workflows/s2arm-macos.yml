@@ -85,33 +85,72 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m venv "$S2ARM_ROOT/venv"
-          "$S2ARM_ROOT/venv/bin/python" -m pip install --quiet gdown
+          "$S2ARM_ROOT/venv/bin/python" -m pip install --quiet 'gdown==6.5.2'
           "$S2ARM_ROOT/venv/bin/python" - <<'PY'
-          import pathlib, os, gdown
+          import pathlib, os, time, re, gdown
           root = pathlib.Path(os.environ["S2ARM_ROOT"])
           inp = root / "input"
-          inp.mkdir()
-          try:
-              result = gdown.download_folder(url=os.environ["DRIVE_FOLDER_URL"], output=str(inp)+"/", quiet=True)
-          except Exception:
-              raise SystemExit("Drive download failed.")
-          if not result:
-              raise SystemExit("Empty download.")
-          files = [p for p in inp.rglob("*") if p.is_file()]
-          keys = [p for p in files if p.name.lower()=="prod.keys"]
-          games = [p for p in files if p.suffix.lower() in {".nsp",".xci",".nsz",".xcz"}]
-          if len(keys)!=1 or not games:
-              raise SystemExit("Expected one prod.keys and Switch game packages.")
+          inp.mkdir(exist_ok=True)
+          def reason(exc):
+              msg = str(exc).lower()
+              if any(x in msg for x in ("quota exceeded", "too many users", "download quota", "too many requests", "rate limit")):
+                  return "quota/rate limit"
+              if "permission" in msg or "public link" in msg or "access denied" in msg:
+                  return "access or sharing restriction"
+              match = re.search(r"(?:status code|http error|http status)\s*[:=]?\s*(\d{3})", msg)
+              if match:
+                  return "HTTP " + match.group(1)
+              if any(x in msg for x in ("timeout","timed out","connection","incomplete","reset","broken pipe")):
+                  return "network interruption"
+              if any(x in msg for x in ("no space","disk full")):
+                  return "disk full"
+              return type(exc).__name__
+          for attempt in range(1,4):
+              try:
+                  entries = gdown.download_folder(url=os.environ["DRIVE_FOLDER_URL"], output=str(inp), quiet=True, skip_download=True, timeout=(30,120))
+                  break
+              except Exception as exc:
+                  why = reason(exc)
+                  print(f"Folder listing attempt {attempt}: {why}", flush=True)
+                  if attempt == 3 or why in ("quota/rate limit","access or sharing restriction","HTTP 403","HTTP 429"):
+                      raise SystemExit("Drive folder listing unavailable.") from None
+                  time.sleep(20*attempt)
+          game_ext = {".nsp",".xci",".nsz",".xcz"}
+          keys = [e for e in entries if pathlib.Path(e.path).name.lower()=="prod.keys"]
+          games = [e for e in entries if pathlib.Path(e.path).suffix.lower() in game_ext]
+          if len(keys)!=1 or len(games)!=6:
+              raise SystemExit(f"Unexpected inventory: {len(keys)} key files, {len(games)} game packages.")
+          print("Drive listing verified: six game packages and one key file.", flush=True)
           game_dir = root / "game"
-          game_dir.mkdir()
-          keys[0].rename(root/"prod.keys")
-          for p in games:
-              target=game_dir/p.name
+          game_dir.mkdir(exist_ok=True)
+          for index, entry in enumerate(games+keys,1):
+              target = game_dir / pathlib.Path(entry.path).name if index<=6 else root/"prod.keys"
               if target.exists():
-                  raise SystemExit("Duplicate game filename.")
-              p.rename(target)
-          print("Downloaded game packages:",len(games))
-          print("Package bytes:",sum(p.stat().st_size for p in game_dir.iterdir()))
+                  raise SystemExit("Unexpected duplicate output filename.")
+              last = [-1]
+              def progress(done, total):
+                  if total:
+                      pct = min(100, int(done*100/total))//10*10
+                      if pct > last[0]:
+                          last[0] = pct
+                          print(f"Input {index}/7: {pct}%", flush=True)
+              for attempt in range(1,4):
+                  try:
+                      gdown.download(id=entry.id, output=str(target), quiet=True, resume=True, retries=2, timeout=(30,120), progress=progress if index<=6 else None)
+                      if not target.is_file() or target.stat().st_size==0:
+                          raise RuntimeError("Empty file")
+                      print(f"Input {index}/7 received.", flush=True)
+                      break
+                  except Exception as exc:
+                      why=reason(exc)
+                      print(f"Input {index}/7 attempt {attempt}: {why}", flush=True)
+                      if attempt==3 or why in ("quota/rate limit","access or sharing restriction","HTTP 403","HTTP 429","disk full"):
+                          raise SystemExit("Drive transfer unavailable; no further automatic retries.") from None
+                      time.sleep(30*attempt)
+          total=sum(p.stat().st_size for p in game_dir.iterdir() if p.suffix.lower() in game_ext)
+          print("Package bytes:",total,flush=True)
+          if total != 18331594016:
+              raise SystemExit("Game input size differs from previously successful download.")
           PY
       - name: Import and recompile game
         shell: bash
