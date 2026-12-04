@@ -9,7 +9,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-latest
-    timeout-minutes: 180
+    timeout-minutes: 360
     steps:
       - name: Validate Apple Silicon and Metal
         shell: bash
@@ -50,7 +50,7 @@ jobs:
           ready=0
           for i in $(seq 1 60); do
             "$ctl" state --json > "$root/state.json"
-            if jq -e '.environmentReady == true and .checkingEnvironment == false and .busy == false and .libraryLoading != true and (.checks | all(.ok == true or (.name | contains("团队"))))' "$root/state.json" >/dev/null; then
+            if jq -e '.environmentReady == true and .checkingEnvironment == false and .busy == false and .libraryLoading != true and (.checks | all(.ok == true or (.name == "Apple ID 团队" or .name == "Apple TV / 独立 App 方案用的 Xcode 团队")))' "$root/state.json" >/dev/null; then
               ready=1
               break
             fi
@@ -58,7 +58,24 @@ jobs:
           done
           jq -r '.checks[] | [.name, (.ok|tostring), .message] | @tsv' "$root/state.json"
           test "$ready" = 1 || { echo 'S2Arm environment not ready'; exit 1; }
-          lib=$(jq -er '.library | select(type == "string" and length > 0)' "$root/state.json")
+          lib=$(jq -r '.library // ""' "$root/state.json")
+          if [[ -z "$lib" || ! -d "$lib" ]]; then
+            lib="$root/library"
+            mkdir -p "$lib"
+            echo 'Initializing explicit game library.'
+            "$ctl" library "$lib" || { echo 'Library initialization command failed'; exit 1; }
+            for i in $(seq 1 60); do
+              "$ctl" state --json > "$root/state.json"
+              if jq -e --arg lib "$lib" '.library == $lib and .busy == false and .libraryLoading != true' "$root/state.json" >/dev/null; then
+                break
+              fi
+              sleep 5
+            done
+          fi
+          "$ctl" state --json > "$root/state.json"
+          lib=$(jq -er '.library | select(type == "string" and length > 0)' "$root/state.json") || { echo 'No game library configured after initialization'; exit 1; }
+          test -d "$lib"
+          echo 'Library path confirmed.'
           echo "S2ARM_LIBRARY=$lib" >> "$GITHUB_ENV"
           echo 'S2Arm launcher and environment ready.'
       - name: Download game inputs
