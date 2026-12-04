@@ -1,0 +1,55 @@
+name: iCloud Drive public link test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Resolve shared file and test transfer
+        env:
+          ICLOUD_TEST_URL: ${{ secrets.ICLOUD_TEST_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, urllib.request, urllib.error, urllib.parse
+          url=os.environ.get("ICLOUD_TEST_URL","")
+          parsed=urllib.parse.urlparse(url)
+          match=re.fullmatch(r"/iclouddrive/([A-Za-z0-9_-]+)",parsed.path)
+          if parsed.scheme!="https" or parsed.hostname not in ("www.icloud.com","icloud.com") or not match:
+              raise SystemExit("Set ICLOUD_TEST_URL to a valid iCloud Drive share link.")
+          endpoint="https://ckdatabasews.icloud.com/database/1/com.apple.cloudkit/production/public/records/resolve"
+          payload=json.dumps({"shortGUIDs":[{"value":match.group(1)}]}).encode()
+          try:
+              req=urllib.request.Request(endpoint,data=payload,headers={"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=30) as resp:
+                  data=json.load(resp)
+              results=data.get("results",[])
+              if not results:
+                  raise SystemExit("iCloud returned no matching shared record.")
+              rec=results[0].get("rootRecord",{})
+              fields=rec.get("fields",{})
+              direct=fields.get("fileContent",{}).get("value",{}).get("downloadURL")
+              if not direct:
+                  if rec.get("recordType")=="structure":
+                      raise SystemExit("This share is a folder; individual file download was not provided.")
+                  raise SystemExit("No public download URL returned; check share access.")
+              if urllib.parse.urlparse(direct).scheme!="https":
+                  raise SystemExit("Invalid download URL scheme.")
+              print("Public file resolved successfully.",flush=True)
+              req=urllib.request.Request(direct,headers={"Range":"bytes=0-65535"})
+              with urllib.request.urlopen(req,timeout=45) as resp:
+                  chunk=resp.read(65536)
+                  print("Download HTTP status:",resp.status)
+                  print("Bytes received:",len(chunk))
+                  if not chunk:
+                      raise SystemExit("No data received.")
+              print("iCloud file transfer probe succeeded; no account or password used.")
+          except urllib.error.HTTPError as exc:
+              raise SystemExit(f"iCloud request rejected: HTTP {exc.code}") from None
+          except Exception as exc:
+              raise SystemExit(f"iCloud probe failed: {type(exc).__name__}") from None
+          PY
