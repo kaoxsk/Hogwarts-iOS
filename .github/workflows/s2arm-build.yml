@@ -34,6 +34,56 @@ jobs:
           $cli = Get-ChildItem (Join-Path $root 'launcher') -Recurse -Filter s2armctl.cmd | Select-Object -First 1
           if (!$cli) { throw 's2armctl.cmd not found.' }
           "S2ARM_CTL=$($cli.FullName)" >> $env:GITHUB_ENV
+      - name: Initialize S2Arm before downloading game
+        shell: pwsh
+        env:
+          GH_TOKEN: ''
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:S2ARM_ROOT
+          $lib = Join-Path $root 'library'
+          New-Item -ItemType Directory -Force $lib | Out-Null
+          function Invoke-Ctl {
+            param([string[]]$Arguments)
+            $result = & $env:S2ARM_CTL @Arguments 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              throw "S2Arm command failed: $($Arguments[0])"
+            }
+            return ($result -join "`n")
+          }
+          function State {
+            $raw = Invoke-Ctl -Arguments @('state','--json')
+            return ($raw | ConvertFrom-Json)
+          }
+          $null = Invoke-Ctl -Arguments @('start')
+          # Wait for the launcher's initial environment and library discovery.
+          for ($i=0; $i -lt 60; $i++) {
+            $s = State
+            if (!$s.checkingEnvironment -and !$s.busy) { break }
+            Start-Sleep -Seconds 5
+          }
+          if ($s.checkingEnvironment -or $s.busy) { throw 'Launcher startup did not settle.' }
+          if (!$s.library -or ([IO.Path]::GetPathRoot([string]$s.library) -ne [IO.Path]::GetPathRoot($lib))) {
+            $reply = & $env:S2ARM_CTL library $lib 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              # No game inputs or keys exist on this runner yet.
+              $reply | ForEach-Object { Write-Host $_ }
+              throw 'Library initialization failed.'
+            }
+          }
+          $null = Invoke-Ctl -Arguments @('env')
+          $ready = $false
+          for ($i=0; $i -lt 60; $i++) {
+            Start-Sleep -Seconds 5
+            $s = State
+            if ($s.environmentReady -and $s.library -and !$s.busy) { $ready=$true; break }
+          }
+          if (!$ready) {
+            $s.checks | ForEach-Object { Write-Host ("Environment check: " + $_.name + " => " + $_.ok + "; " + $_.message) }
+            throw 'Launcher environment or library not ready.'
+          }
+          "S2ARM_LIBRARY=$($s.library)" >> $env:GITHUB_ENV
+          Write-Host 'Launcher and library ready.'
       - name: Download game inputs from Drive
         shell: pwsh
         env:
@@ -78,8 +128,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $root = $env:S2ARM_ROOT
-          $lib = Join-Path $root 'library'
-          New-Item -ItemType Directory -Force $lib | Out-Null
+          $lib = $env:S2ARM_LIBRARY
           function Invoke-Ctl {
             param([string[]]$Arguments)
             $result = & $env:S2ARM_CTL @Arguments 2>&1
@@ -93,20 +142,8 @@ jobs:
             return ($raw | ConvertFrom-Json)
           }
           $null = Invoke-Ctl -Arguments @('start')
-          $null = Invoke-Ctl -Arguments @('library',$lib)
-          $null = Invoke-Ctl -Arguments @('env')
-          $ready = $false
-          for ($i=0; $i -lt 60; $i++) {
-            Start-Sleep -Seconds 5
-            $s = State
-            if ($s.environmentReady -and $s.library -and !$s.busy) { $ready=$true; break }
-            if ($i % 6 -eq 0) { Write-Host "Environment check in progress." }
-          }
-          if (!$ready) {
-            $s.checks | ForEach-Object { Write-Host ("Environment check: " + $_.name + " => " + $_.ok) }
-            throw 'Launcher environment or library not ready.'
-          }
-          Write-Host 'Launcher and library ready.'
+          $s = State
+          if (!$s.environmentReady -or !$s.library -or $s.busy) { throw 'Launcher no longer ready.' }
           $null = Invoke-Ctl -Arguments @('keys',(Join-Path $root 'prod.keys'))
           if (!(State).hasImportedKeys) { throw 'Key import not confirmed.' }
           Write-Host 'Keys imported.'
