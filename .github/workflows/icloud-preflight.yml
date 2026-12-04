@@ -1,6 +1,9 @@
 name: iCloud Drive public link test
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/icloud-preflight.yml'
 permissions:
   contents: read
 jobs:
@@ -17,6 +20,8 @@ jobs:
           python3 - <<'PY'
           import json, os, re, urllib.request, urllib.error, urllib.parse
           url=os.environ.get("ICLOUD_TEST_URL","")
+          if not url:
+              raise SystemExit("Missing ICLOUD_TEST_URL repository secret. No network request was made.")
           parsed=urllib.parse.urlparse(url)
           match=re.fullmatch(r"/iclouddrive/([A-Za-z0-9_-]+)",parsed.path)
           if parsed.scheme!="https" or parsed.hostname not in ("www.icloud.com","icloud.com") or not match:
