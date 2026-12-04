@@ -12,7 +12,7 @@ concurrency:
 jobs:
   build:
     runs-on: xcode-27
-    timeout-minutes: 180
+    timeout-minutes: 360
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -104,12 +104,62 @@ jobs:
           export PATH="$ROOT/venv/bin:$PATH"
           mkdir -p "$ROOT/out"
           python - <<'PY'
-          import os, pathlib, subprocess, json, re
+          import os, pathlib, subprocess, json, re, threading, time, shutil, math
           root=pathlib.Path(os.environ["ROOT"])
           cmd=["python","scripts/build_ipa_from_nsp.py",str(root/"game"),"-k",str(root/"prod.keys"),"--title-id","0100F7E00C70E000","--package","v327680","--platform","ios","--romfs","separate","--shader-files","--app-name","Hogwarts Legacy","--work-dir",str(root/"work"),"-o",str(root/"out/HogwartsLegacy.ipa"),"--progress","json"]
           last=-1
+          last_phase=None
+          stop=threading.Event()
+          def heartbeat(proc):
+              started=time.monotonic()
+              offsets={}
+              patterns={"metal error":r"(?:fatal )?error:","compiler failure":r"(?:compilation failed|compiler failed|metal failed)","disk space":r"no space left|disk full", "memory pressure":r"out of memory|cannot allocate memory|killed: 9", "timeout":r"timed out|timeout expired"}
+              while not stop.wait(30):
+                  try:
+                      rows=[]
+                      result=subprocess.run(["ps","-axo","pid=,ppid=,%cpu=,rss=,comm="],capture_output=True,text=True,timeout=10,check=True)
+                      for line in result.stdout.splitlines():
+                          a=line.strip().split(None,4)
+                          if len(a)==5:
+                              try: rows.append((int(a[0]),int(a[1]),float(a[2]),int(a[3]),pathlib.Path(a[4]).name))
+                              except ValueError: pass
+                      ids={proc.pid}
+                      while True:
+                          more={p for p,pp,_,_,_ in rows if pp in ids}-ids
+                          if not more: break
+                          ids.update(more)
+                      active=[row for row in rows if row[0] in ids]
+                      cpu=sum(row[2] for row in active)
+                      rss=sum(row[3] for row in active)/1048576
+                      metal=sum(1 for row in active if row[4] in ("metal","metalfe","metallib","air-lld","air-opt","clang","clang++"))
+                      free=shutil.disk_usage(root).free/2**30
+                      print(f"Heartbeat: {int(time.monotonic()-started)}s; processes={len(active)}; CPU={cpu:.1f}%; summed RSS={rss:.2f} GiB; Metal/compiler processes={metal}; free disk={free:.1f} GiB",flush=True)
+                      try:
+                          f=root/"work/shader/progress.json"
+                          d=json.loads(f.read_text())
+                          phase=d.get("step","")
+                          if isinstance(phase,str) and re.fullmatch(r"[A-Za-z0-9 ._+/()-]{1,100}",phase):
+                              nums=" ".join(f"{k}={d[k]}" for k in ("done","total","cached","misses","bytes") if isinstance(d.get(k),(int,float)))
+                              print(f"Shader phase: {phase}; {nums}; last update {max(0,int(time.time()-f.stat().st_mtime))}s ago",flush=True)
+                      except (OSError,ValueError,TypeError): pass
+                      for f in (root/"work/logs").glob("*.log"):
+                          if not f.is_file(): continue
+                          size=f.stat().st_size
+                          offset=offsets.get(f,0)
+                          if size==offset: continue
+                          with f.open("rb") as stream:
+                              stream.seek(max(0,min(offset,size),size-262144))
+                              chunk=stream.read(262144).decode(errors="replace").lower()
+                          offsets[f]=size
+                          for label,pat in patterns.items():
+                              n=len(re.findall(pat,chunk))
+                              if n: print(f"Filtered diagnostic: {label}: {n} matches in recent log output",flush=True)
+                  except Exception as exc:
+                      print("Heartbeat unavailable:",type(exc).__name__,flush=True)
           with (root/"build.log").open("w") as log:
               p=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors="replace",bufsize=1)
+              monitor=threading.Thread(target=heartbeat,args=(p,),daemon=True)
+              monitor.start()
               for line in p.stdout:
                   log.write(line)
                   log.flush()
@@ -121,15 +171,25 @@ jobs:
                   if not re.fullmatch(r"[A-Za-z0-9 ._+/()&-]{1,100}",name): continue
                   if ev=="stage":
                       last=-1
+                      last_phase=None
                       print("Stage:",e.get("k"),"/",e.get("n"),name,flush=True)
                   elif ev=="progress" and isinstance(e.get("frac"),(int,float)):
-                      pct=int(e["frac"]*100)//10*10
+                      frac=e["frac"]
+                      if not math.isfinite(frac): continue
+                      phase=e.get("step","")
+                      if not isinstance(phase,str) or not re.fullmatch(r"[A-Za-z0-9 ._+/()-]{0,100}",phase): phase=""
+                      if phase!=last_phase:
+                          last=-1
+                          last_phase=phase
+                      pct=max(0,min(100,int(frac*100)))
                       if pct>last:
                           last=pct
-                          print(name, pct, "%",flush=True)
+                          print(name, phase, pct, "%",flush=True)
                   elif ev=="stage_end":
                       print("Stage finished:",name,"success" if e.get("ok") else "failed",flush=True)
               code=p.wait()
+              stop.set()
+              monitor.join(timeout=12)
           if code:
               data=(root/"build.log").read_text(errors="replace").lower()
               for keyword in ["disk space","no space left","metal compiler","metal 4","missing modules","build mismatch","hash mismatch","shader translation","oodle","xcode","permission denied"]:
