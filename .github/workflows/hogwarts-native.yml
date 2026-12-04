@@ -58,79 +58,114 @@ jobs:
           test -f "$ROOT/nxnative/dm/games/0100F7E00C70E000/game.tsv"
           "$ROOT/venv/bin/python" -c 'import platform,sys; assert platform.machine()=="arm64" and sys.version_info >= (3,12)'
           df -h "$ROOT"
-      - name: Download supplied game files privately
+      - name: Download and validate iCloud ZIP privately
         shell: bash
         env:
-          DRIVE_FOLDER_URL: ${{ secrets.DRIVE_FOLDER_URL }}
+          ICLOUD_TEST_URL: ${{ secrets.ICLOUD_TEST_URL }}
         run: |
           set -euo pipefail
-          "$ROOT/venv/bin/python" -m pip install --quiet 'gdown==6.5.2'
           "$ROOT/venv/bin/python" - <<'PY'
-          import pathlib, os, time, re, gdown
-          root = pathlib.Path(os.environ["ROOT"])
-          inp = root / "input"
-          inp.mkdir(exist_ok=True)
-          def reason(exc):
-              msg = str(exc).lower()
-              if any(x in msg for x in ("quota exceeded", "too many users", "download quota", "too many requests", "rate limit")):
-                  return "quota/rate limit"
-              if "permission" in msg or "public link" in msg or "access denied" in msg:
-                  return "access or sharing restriction"
-              match = re.search(r"(?:status code|http error|http status)\s*[:=]?\s*(\d{3})", msg)
-              if match:
-                  return "HTTP " + match.group(1)
-              if any(x in msg for x in ("timeout","timed out","connection","incomplete","reset","broken pipe")):
-                  return "network interruption"
-              if any(x in msg for x in ("no space","disk full")):
-                  return "disk full"
-              return type(exc).__name__
-          for attempt in range(1,4):
+          import json, os, pathlib, re, shutil, time, urllib.request, urllib.parse, urllib.error, zipfile, stat
+          root=pathlib.Path(os.environ["ROOT"])
+          url=urllib.parse.urlparse(os.environ["ICLOUD_TEST_URL"])
+          m=re.fullmatch(r"/iclouddrive/([A-Za-z0-9_-]+)",url.path)
+          if url.scheme!="https" or url.hostname not in ("www.icloud.com","icloud.com") or not m:
+              raise SystemExit("Invalid iCloud file share secret.")
+          endpoint="https://ckdatabasews.icloud.com/database/1/com.apple.cloudkit/production/public/records/resolve"
+          def resolve():
+              req=urllib.request.Request(endpoint,data=json.dumps({"shortGUIDs":[{"value":m.group(1)}]}).encode(),headers={"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=60) as resp:
+                  d=json.load(resp)
+              direct=d["results"][0]["rootRecord"]["fields"]["fileContent"]["value"]["downloadURL"]
+              if urllib.parse.urlparse(direct).scheme!="https":
+                  raise ValueError("Invalid transfer URL")
+              return direct
+          expected=18331594016
+          archive=root/"icloud-input.zip"
+          if shutil.disk_usage(root).free < 2*expected+2*2**30:
+              raise SystemExit("Insufficient space for archive and extraction.")
+          total=None
+          last=-1
+          failures=0
+          direct=None
+          while total is None or (archive.stat().st_size if archive.exists() else 0)<total:
+              offset=archive.stat().st_size if archive.exists() else 0
               try:
-                  entries = gdown.download_folder(url=os.environ["DRIVE_FOLDER_URL"], output=str(inp), quiet=True, skip_download=True, timeout=(30,120))
-                  break
-              except Exception as exc:
-                  why = reason(exc)
-                  print(f"Folder listing attempt {attempt}: {why}", flush=True)
-                  if attempt == 3 or why in ("quota/rate limit","access or sharing restriction","HTTP 403","HTTP 429"):
-                      raise SystemExit("Drive folder listing unavailable.") from None
-                  time.sleep(20*attempt)
-          game_ext = {".nsp",".xci",".nsz",".xcz"}
-          keys = [e for e in entries if pathlib.Path(e.path).name.lower()=="prod.keys"]
-          games = [e for e in entries if pathlib.Path(e.path).suffix.lower() in game_ext]
-          if len(keys)!=1 or len(games)!=6:
-              raise SystemExit(f"Unexpected inventory: {len(keys)} key files, {len(games)} game packages.")
-          print("Drive listing verified: six game packages and one key file.", flush=True)
-          game_dir = root / "game"
+                  if direct is None: direct=resolve()
+                  req=urllib.request.Request(direct,headers={"Range":f"bytes={offset}-","Accept-Encoding":"identity"})
+                  with urllib.request.urlopen(req,timeout=90) as resp:
+                      if resp.status==206:
+                          match=re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)",resp.headers.get("Content-Range",""))
+                          if not match or int(match.group(1))!=offset:
+                              raise ValueError("Invalid content range")
+                          start,end,size=map(int,match.groups())
+                          if not start<=end<size: raise ValueError("Invalid range bounds")
+                          length=end-start+1
+                      elif resp.status==200 and offset==0:
+                          size=int(resp.headers["Content-Length"])
+                          length=size
+                      else:
+                          raise ValueError("Unexpected download response")
+                      if total is not None and size!=total: raise ValueError("Archive size changed")
+                      if not 0<size<=24*2**30: raise ValueError("Unexpected archive size")
+                      if total is None:
+                          total=size
+                          print(f"iCloud ZIP size: {total} bytes",flush=True)
+                      remaining=length
+                      with archive.open("ab") as out:
+                          while remaining:
+                              chunk=resp.read(min(4*2**20,remaining))
+                              if not chunk: raise OSError("Incomplete transfer")
+                              out.write(chunk)
+                              offset+=len(chunk)
+                              remaining-=len(chunk)
+                              pct=min(100,100*offset//total)
+                              if pct>last:
+                                  last=pct
+                                  print(f"iCloud download: {pct}% ({offset}/{total} bytes)",flush=True)
+                  failures=0
+              except urllib.error.HTTPError as exc:
+                  if exc.code in (401,403,429):
+                      raise SystemExit(f"iCloud access or rate restriction: HTTP {exc.code}. Transfer stopped.") from None
+                  failures+=1
+                  direct=None
+                  print(f"Transfer interrupted: HTTP {exc.code}; retry {failures}/3",flush=True)
+              except (OSError,ValueError,KeyError,IndexError) as exc:
+                  failures+=1
+                  direct=None
+                  print(f"Transfer interrupted: {type(exc).__name__}; retry {failures}/3",flush=True)
+              if failures>=3: raise SystemExit("iCloud download failed after retries.")
+              if failures: time.sleep(15*failures)
+          if archive.stat().st_size!=total: raise SystemExit("Archive size mismatch.")
+          print("Full iCloud ZIP received; validating inventory.",flush=True)
+          game_dir=root/"game"
           game_dir.mkdir(exist_ok=True)
-          for index, entry in enumerate(games+keys,1):
-              target = game_dir / pathlib.Path(entry.path).name if index<=6 else root/"prod.keys"
-              if target.exists():
-                  raise SystemExit("Unexpected duplicate output filename.")
-              last = [-1]
-              def progress(done, total):
-                  if total:
-                      pct = min(100, int(done*100/total))//10*10
-                      if pct > last[0]:
-                          last[0] = pct
-                          print(f"Input {index}/7: {pct}%", flush=True)
-              for attempt in range(1,4):
-                  try:
-                      gdown.download(id=entry.id, output=str(target), quiet=True, resume=True, retries=2, timeout=(30,120), progress=progress if index<=6 else None)
-                      if not target.is_file() or target.stat().st_size==0:
-                          raise RuntimeError("Empty file")
-                      print(f"Input {index}/7 received.", flush=True)
-                      break
-                  except Exception as exc:
-                      why=reason(exc)
-                      print(f"Input {index}/7 attempt {attempt}: {why}", flush=True)
-                      if attempt==3 or why in ("quota/rate limit","access or sharing restriction","HTTP 403","HTTP 429","disk full"):
-                          raise SystemExit("Drive transfer unavailable; no further automatic retries.") from None
-                      time.sleep(30*attempt)
+          game_ext={".nsp",".xci",".nsz",".xcz"}
+          try:
+              with zipfile.ZipFile(archive) as z:
+                  members=[i for i in z.infolist() if not i.is_dir() and "__MACOSX" not in pathlib.PurePosixPath(i.filename).parts and not pathlib.PurePosixPath(i.filename).name.startswith("._")]
+                  games=[i for i in members if pathlib.PurePosixPath(i.filename).suffix.lower() in game_ext]
+                  keys=[i for i in members if pathlib.PurePosixPath(i.filename).name.lower()=="prod.keys"]
+                  if len(games)!=6 or len(keys)!=1 or sum(i.file_size for i in games)!=expected:
+                      raise SystemExit(f"ZIP inventory mismatch: {len(games)} packages, {len(keys)} key files, {sum(i.file_size for i in games)} package bytes.")
+                  if not 0<keys[0].file_size<=2**20: raise SystemExit("Unexpected key file size.")
+                  if shutil.disk_usage(root).free < expected+2**30: raise SystemExit("Insufficient extraction space.")
+                  names=set()
+                  for index,i in enumerate(games+keys,1):
+                      if stat.S_ISLNK(i.external_attr>>16): raise SystemExit("Unexpected symbolic link.")
+                      name=pathlib.PurePosixPath(i.filename).name
+                      if name.lower() in names or "\\" in name: raise SystemExit("Unsafe or duplicate archive filename.")
+                      names.add(name.lower())
+                      target=game_dir/name if index<=6 else root/"prod.keys"
+                      with z.open(i) as src, target.open("xb") as out:
+                          shutil.copyfileobj(src,out,4*2**20)
+                      if target.stat().st_size!=i.file_size: raise SystemExit("Extracted size mismatch.")
+                      print(f"Input {index}/7 extracted and CRC verified.",flush=True)
+          except (OSError,RuntimeError,zipfile.BadZipFile) as exc:
+              raise SystemExit(f"ZIP extraction failed: {type(exc).__name__}") from None
           (root/"prod.keys").chmod(0o600)
-          total=sum(p.stat().st_size for p in game_dir.iterdir() if p.suffix.lower() in game_ext)
-          print("Package bytes:",total,flush=True)
-          if total != 18331594016:
-              raise SystemExit("Game input size differs from previously successful download.")
+          archive.unlink()
+          print("All six game packages and one key file validated; ZIP removed.",flush=True)
           PY
           df -h "$ROOT"
       - name: Recompile Hogwarts Legacy 1.0.5
