@@ -1,0 +1,195 @@
+name: Hogwarts Legacy S2Arm Windows build
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/s2arm-build.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Fetch official Windows launcher
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = 'D:\s2arm-build'
+          if (!(Test-Path 'D:\')) { $root = Join-Path $env:RUNNER_TEMP 's2arm-build' }
+          New-Item -ItemType Directory -Force $root | Out-Null
+          "S2ARM_ROOT=$root" >> $env:GITHUB_ENV
+          $release = gh release view v0.6.13 --repo jhaizhou-ops/S2Arm --json assets | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Official release lookup failed.' }
+          $assets = @($release.assets | Where-Object { $_.name -match '(?i)win.*\.zip$' -and $_.name -notmatch '(?i)symbols|debug|arm64' })
+          if ($assets.Count -ne 1) {
+            $release.assets | ForEach-Object { Write-Host $_.name }
+            throw 'Could not identify one portable Windows launcher archive.'
+          }
+          gh release download v0.6.13 --repo jhaizhou-ops/S2Arm --pattern $assets[0].name --dir $root
+          if ($LASTEXITCODE -ne 0) { throw 'Download failed.' }
+          Expand-Archive -LiteralPath (Join-Path $root $assets[0].name) -DestinationPath (Join-Path $root 'launcher')
+          $cli = Get-ChildItem (Join-Path $root 'launcher') -Recurse -Filter s2armctl.cmd | Select-Object -First 1
+          if (!$cli) { throw 's2armctl.cmd not found.' }
+          "S2ARM_CTL=$($cli.FullName)" >> $env:GITHUB_ENV
+      - name: Download game inputs from Drive
+        shell: pwsh
+        env:
+          DRIVE_FOLDER_URL: ${{ secrets.DRIVE_FOLDER_URL }}
+          GH_TOKEN: ''
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install gdown --quiet
+          if ($LASTEXITCODE -ne 0) { throw 'gdown install failed.' }
+          @'
+          import pathlib, os, gdown
+          root = pathlib.Path(os.environ["S2ARM_ROOT"])
+          inp = root / "input"
+          inp.mkdir()
+          try:
+              result = gdown.download_folder(url=os.environ["DRIVE_FOLDER_URL"], output=str(inp)+"/", quiet=True)
+          except Exception:
+              raise SystemExit("Drive download failed.")
+          if not result:
+              raise SystemExit("Empty download.")
+          files = [p for p in inp.rglob("*") if p.is_file()]
+          keys = [p for p in files if p.name.lower()=="prod.keys"]
+          games = [p for p in files if p.suffix.lower() in {".nsp",".xci",".nsz",".xcz"}]
+          if len(keys)!=1 or not games:
+              raise SystemExit("Expected one prod.keys and Switch game packages.")
+          game_dir = root / "game"
+          game_dir.mkdir()
+          keys[0].rename(root/"prod.keys")
+          for p in games:
+              target=game_dir/p.name
+              if target.exists():
+                  raise SystemExit("Duplicate game filename.")
+              p.rename(target)
+          print("Downloaded game packages:",len(games))
+          print("Package bytes:",sum(p.stat().st_size for p in game_dir.iterdir()))
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Input preparation failed.' }
+      - name: Start launcher, import and build
+        shell: pwsh
+        env:
+          GH_TOKEN: ''
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:S2ARM_ROOT
+          $lib = Join-Path $root 'library'
+          New-Item -ItemType Directory -Force $lib | Out-Null
+          function Invoke-Ctl {
+            param([string[]]$Arguments)
+            $result = & $env:S2ARM_CTL @Arguments 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              throw "S2Arm command failed: $($Arguments[0])"
+            }
+            return ($result -join "`n")
+          }
+          function State {
+            $raw = Invoke-Ctl -Arguments @('state','--json')
+            return ($raw | ConvertFrom-Json)
+          }
+          $null = Invoke-Ctl -Arguments @('start')
+          $null = Invoke-Ctl -Arguments @('library',$lib)
+          $null = Invoke-Ctl -Arguments @('env')
+          $ready = $false
+          for ($i=0; $i -lt 60; $i++) {
+            Start-Sleep -Seconds 5
+            $s = State
+            if ($s.environmentReady -and $s.library -and !$s.busy) { $ready=$true; break }
+            if ($i % 6 -eq 0) { Write-Host "Environment check in progress." }
+          }
+          if (!$ready) {
+            $s.checks | ForEach-Object { Write-Host ("Environment check: " + $_.name + " => " + $_.ok) }
+            throw 'Launcher environment or library not ready.'
+          }
+          Write-Host 'Launcher and library ready.'
+          $null = Invoke-Ctl -Arguments @('keys',(Join-Path $root 'prod.keys'))
+          if (!(State).hasImportedKeys) { throw 'Key import not confirmed.' }
+          Write-Host 'Keys imported.'
+          $null = Invoke-Ctl -Arguments @('games',(Join-Path $root 'game'))
+          $s = State
+          $games = @($s.games | Where-Object { $_.id -eq '0100F7E00C70E000' -or $_.name -match 'Hogwarts Legacy' })
+          if ($games.Count -ne 1) { throw 'Could not identify exactly one Hogwarts Legacy entry.' }
+          $game = $games[0]
+          if (!$game.buildable) { throw 'Game reported as not buildable.' }
+          $gid = [string]$game.id
+          Write-Host 'Game imported and marked buildable.'
+          $null = Invoke-Ctl -Arguments @('build',$gid,'ios')
+          Write-Host 'S2Arm iOS build started.'
+          $watch = [Diagnostics.Stopwatch]::StartNew()
+          do {
+            Start-Sleep -Seconds 15
+            $s = State
+            $game = $s.games | Where-Object id -eq $gid | Select-Object -First 1
+            Write-Host ("Build status: busy=" + $s.busy + "; ready=" + $game.iphoneReady + "; elapsed seconds=" + [int]$watch.Elapsed.TotalSeconds)
+            if (!$s.busy -and $game.iphoneReady) { break }
+            if (!$s.busy -and $watch.Elapsed.TotalSeconds -gt 90) { throw 'Build stopped without an iPhone package.' }
+          } while ($watch.Elapsed.TotalMinutes -lt 115)
+          if (!$game.iphoneReady) { throw 'Build time limit reached.' }
+          Write-Host 'Game build completed.'
+          $null = Invoke-Ctl -Arguments @('selfsign',$gid)
+          Write-Host 'Export for self-signing requested.'
+          $watch.Restart()
+          $complete = $false
+          do {
+            Start-Sleep -Seconds 10
+            $s = State
+            $exports = @(Get-ChildItem -LiteralPath $lib -Recurse -File -Filter '*.s2arm' -ErrorAction SilentlyContinue)
+            if (!$s.busy -and $exports.Count -eq 1) {
+              $pkg = $exports[0]
+              $img = [IO.Path]::ChangeExtension($pkg.FullName,'.img')
+              if ((Test-Path -LiteralPath $img) -and $pkg.Length -gt 0 -and (Get-Item -LiteralPath $img).Length -gt 0) {
+                $complete = $true
+                break
+              }
+            }
+            Write-Host ("Export status: busy=" + $s.busy + "; elapsed seconds=" + [int]$watch.Elapsed.TotalSeconds)
+          } while ($watch.Elapsed.TotalMinutes -lt 20)
+          if (!$complete) { throw 'Self-sign export did not produce both required files.' }
+          "S2ARM_PACKAGE=$($pkg.FullName)" >> $env:GITHUB_ENV
+          "S2ARM_IMAGE=$img" >> $env:GITHUB_ENV
+          Write-Host 'Both S2Arm export files exist.'
+      - name: Encrypt exported files
+        shell: pwsh
+        env:
+          EXPORT_PASSWORD: ${{ secrets.EXPORT_PASSWORD }}
+          DRIVE_FOLDER_URL: ${{ secrets.DRIVE_FOLDER_URL }}
+          GH_TOKEN: ''
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $password = $env:EXPORT_PASSWORD
+          if (!$password) { $password = $env:DRIVE_FOLDER_URL }
+          if (!$password) { throw 'Missing export password.' }
+          $seven = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          if (!(Test-Path $seven)) { $seven = (Get-Command 7z.exe -ErrorAction Stop).Source }
+          $out = Join-Path $env:S2ARM_ROOT 'encrypted'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          foreach ($item in @(@{Input=$env:S2ARM_PACKAGE; Name='HogwartsLegacy-S2Arm.7z'},@{Input=$env:S2ARM_IMAGE; Name='HogwartsLegacy-Image.7z'})) {
+            Push-Location (Split-Path -Parent $item.Input)
+            try {
+              & $seven a -t7z -mhe=on -mx=0 "-p$password" (Join-Path $out $item.Name) (Split-Path -Leaf $item.Input) | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw 'Encryption failed.' }
+            } finally { Pop-Location }
+          }
+          "S2ARM_OUTPUT=$out" >> $env:GITHUB_ENV
+          Write-Host 'Encrypted archives ready.'
+      - name: Upload encrypted S2Arm package
+        uses: actions/upload-artifact@v4
+        with:
+          name: HogwartsLegacy-S2Arm-encrypted
+          path: ${{ env.S2ARM_OUTPUT }}/HogwartsLegacy-S2Arm.7z
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload encrypted game image
+        uses: actions/upload-artifact@v4
+        with:
+          name: HogwartsLegacy-S2Arm-image-encrypted
+          path: ${{ env.S2ARM_OUTPUT }}/HogwartsLegacy-Image.7z
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
