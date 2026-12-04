@@ -16,12 +16,13 @@ jobs:
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       HOMEBREW_NO_AUTO_UPDATE: '1'
-      ROOT: ${{ runner.temp }}/hogwarts-native
     steps:
       - name: Prepare Xcode and disk
         shell: bash
         run: |
           set -euo pipefail
+          ROOT="$RUNNER_TEMP/hogwarts-native"
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
           mkdir -p "$ROOT"
           test -d "$DEVELOPER_DIR"
           xcodebuild -version
