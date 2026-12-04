@@ -1,0 +1,49 @@
+name: S2Arm Windows CLI compatibility
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/s2arm-windows.yml'
+permissions:
+  contents: read
+jobs:
+  cli:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Fetch official Windows launcher
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = 'D:\s2arm-probe'
+          if (!(Test-Path 'D:\')) { $root = Join-Path $env:RUNNER_TEMP 's2arm-probe' }
+          New-Item -ItemType Directory -Force $root | Out-Null
+          "S2ARM_ROOT=$root" >> $env:GITHUB_ENV
+          $release = gh release view v0.6.13 --repo jhaizhou-ops/S2Arm --json assets | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Official release lookup failed.' }
+          $assets = @($release.assets | Where-Object { $_.name -match '(?i)win.*\.zip$' -and $_.name -notmatch '(?i)symbols|debug|arm64' })
+          if ($assets.Count -ne 1) {
+            $release.assets | ForEach-Object { Write-Host $_.name }
+            throw 'Could not identify one portable Windows launcher archive.'
+          }
+          gh release download v0.6.13 --repo jhaizhou-ops/S2Arm --pattern $assets[0].name --dir $root
+          if ($LASTEXITCODE -ne 0) { throw 'Download failed.' }
+          Expand-Archive -LiteralPath (Join-Path $root $assets[0].name) -DestinationPath (Join-Path $root 'launcher')
+          $cli = Get-ChildItem (Join-Path $root 'launcher') -Recurse -Filter s2armctl.cmd | Select-Object -First 1
+          if (!$cli) { throw 's2armctl.cmd not found.' }
+          "S2ARM_CTL=$($cli.FullName)" >> $env:GITHUB_ENV
+      - name: Inspect CLI and launcher session
+        shell: pwsh
+        env:
+          GH_TOKEN: ''
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:S2ARM_CTL help
+          & $env:S2ARM_CTL start
+          if ($LASTEXITCODE -ne 0) { throw 'S2Arm launcher did not start in this runner session.' }
+          & $env:S2ARM_CTL env
+          & $env:S2ARM_CTL next --json
+          if ($LASTEXITCODE -ne 0) { throw 'S2Arm control interface unavailable.' }
+          Write-Host 'CLI responded. No game files or keys were downloaded.'
