@@ -1,0 +1,36 @@
+name: Runner preflight
+on:
+  push:
+    paths:
+      - '.github/workflows/runner-preflight.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Measure environment
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name,Used,Free
+          dotnet --info
+          git --version
+          Get-Command clang,cmake,ninja -ErrorAction SilentlyContinue
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Measure environment
+        run: |
+          df -h
+          uname -m
+          xcodebuild -version
+          ls /Applications | grep Xcode || true
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Test Metal compiler
+        run: |
+          printf '#include <metal_stdlib>\nusing namespace metal;\nkernel void probe(device uint *p [[buffer(0)]], uint i [[thread_position_in_grid]]) { p[i] = i; }\n' > probe.metal
+          xcrun -sdk iphoneos metal -c probe.metal -o probe.air
+          xcrun -sdk iphoneos metallib probe.air -o probe.metallib
