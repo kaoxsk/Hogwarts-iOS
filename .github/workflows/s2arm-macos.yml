@@ -1,0 +1,171 @@
+name: Hogwarts Legacy S2Arm macOS
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/s2arm-macos.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 180
+    steps:
+      - name: Validate Apple Silicon and Metal
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          root="$RUNNER_TEMP/s2arm-mac"
+          mkdir -p "$root"
+          echo "S2ARM_ROOT=$root" >> "$GITHUB_ENV"
+          printf '#include <metal_stdlib>\nusing namespace metal;\nkernel void probe(device uint *p [[buffer(0)]], uint i [[thread_position_in_grid]]) { p[i] = i; }\n' > "$root/probe.metal"
+          if ! xcrun -sdk iphoneos metal -c "$root/probe.metal" -o "$root/probe.air"; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun -sdk iphoneos metal -c "$root/probe.metal" -o "$root/probe.air"
+          fi
+          xcrun -sdk iphoneos metallib "$root/probe.air" -o "$root/probe.metallib"
+          df -h "$root"
+          free_gib=$(df -g "$root" | awk 'NR==2 {print $4}')
+          test "$free_gib" -ge 65 || { echo 'Insufficient space for full build'; exit 1; }
+      - name: Fetch and start official S2Arm macOS launcher
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          root="$S2ARM_ROOT"
+          gh release download v0.6.13 --repo jhaizhou-ops/S2Arm --pattern S2Arm-mac-arm64.dmg --dir "$root"
+          mkdir "$root/mount"
+          hdiutil attach "$root/S2Arm-mac-arm64.dmg" -nobrowse -readonly -mountpoint "$root/mount"
+          ditto "$root/mount/S2Arm.app" "$root/S2Arm.app"
+          hdiutil detach "$root/mount"
+          ctl="$root/S2Arm.app/Contents/Resources/s2armctl"
+          test -x "$ctl"
+          echo "S2ARM_CTL=$ctl" >> "$GITHUB_ENV"
+          "$ctl" start
+          "$ctl" env
+          ready=0
+          for i in $(seq 1 60); do
+            "$ctl" state --json > "$root/state.json"
+            if jq -e '.environmentReady == true and .checkingEnvironment == false and .busy == false and .libraryLoading != true and (.checks | all(.ok == true))' "$root/state.json" >/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 5
+          done
+          jq -r '.checks[] | [.name, (.ok|tostring), .message] | @tsv' "$root/state.json"
+          test "$ready" = 1 || { echo 'S2Arm environment not ready'; exit 1; }
+          lib=$(jq -er '.library | select(type == "string" and length > 0)' "$root/state.json")
+          echo "S2ARM_LIBRARY=$lib" >> "$GITHUB_ENV"
+          echo 'S2Arm launcher and environment ready.'
+      - name: Download game inputs
+        shell: bash
+        env:
+          DRIVE_FOLDER_URL: ${{ secrets.DRIVE_FOLDER_URL }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$S2ARM_ROOT/venv"
+          "$S2ARM_ROOT/venv/bin/python" -m pip install --quiet gdown
+          "$S2ARM_ROOT/venv/bin/python" - <<'PY'
+          import pathlib, os, gdown
+          root = pathlib.Path(os.environ["S2ARM_ROOT"])
+          inp = root / "input"
+          inp.mkdir()
+          try:
+              result = gdown.download_folder(url=os.environ["DRIVE_FOLDER_URL"], output=str(inp)+"/", quiet=True)
+          except Exception:
+              raise SystemExit("Drive download failed.")
+          if not result:
+              raise SystemExit("Empty download.")
+          files = [p for p in inp.rglob("*") if p.is_file()]
+          keys = [p for p in files if p.name.lower()=="prod.keys"]
+          games = [p for p in files if p.suffix.lower() in {".nsp",".xci",".nsz",".xcz"}]
+          if len(keys)!=1 or not games:
+              raise SystemExit("Expected one prod.keys and Switch game packages.")
+          game_dir = root / "game"
+          game_dir.mkdir()
+          keys[0].rename(root/"prod.keys")
+          for p in games:
+              target=game_dir/p.name
+              if target.exists():
+                  raise SystemExit("Duplicate game filename.")
+              p.rename(target)
+          print("Downloaded game packages:",len(games))
+          print("Package bytes:",sum(p.stat().st_size for p in game_dir.iterdir()))
+          PY
+      - name: Import and recompile game
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$S2ARM_ROOT"
+          ctl="$S2ARM_CTL"
+          "$ctl" start
+          "$ctl" keys "$root/prod.keys" > "$root/keys.log" 2>&1 || { echo 'Key import failed'; exit 1; }
+          "$ctl" games "$root/game" > "$root/import.log" 2>&1 || { echo 'Game import failed'; exit 1; }
+          "$ctl" state --json > "$root/state.json"
+          gid=$(jq -er '[.games[] | select((.id|ascii_upcase) == "0100F7E00C70E000" or (.name|test("Hogwarts Legacy";"i"))) | select(.buildable == true)] | select(length == 1) | .[0].id' "$root/state.json")
+          echo 'Game imported and marked buildable.'
+          "$ctl" build "$gid" ios > "$root/build-start.log" 2>&1 || { echo 'Build start failed'; exit 1; }
+          "$ctl" wait "$gid" --op ipa --timeout 7200 > "$root/build.log" 2>&1 &
+          waiter=$!
+          while kill -0 "$waiter" 2>/dev/null; do
+            sleep 20
+            if "$ctl" state --json > "$root/state.json"; then
+              jq -r --arg gid "$gid" '[.tasks[] | select(.gameId == $gid and .operation == "ipa")] | last // {} | "Build status: \(.state // "starting") \(.done // 0)/\(.total // 0)"' "$root/state.json"
+            fi
+          done
+          wait "$waiter" || { echo 'S2Arm build failed'; exit 1; }
+          "$ctl" selfsign "$gid" > "$root/selfsign.log" 2>&1 || { echo 'Export start failed'; exit 1; }
+          echo 'Export requested.'
+          python3 - <<'PY'
+          import os, pathlib, time, subprocess, json
+          root=pathlib.Path(os.environ["S2ARM_ROOT"])
+          lib=pathlib.Path(os.environ["S2ARM_LIBRARY"])
+          for i in range(120):
+              time.sleep(10)
+              state=json.loads(subprocess.check_output([os.environ["S2ARM_CTL"],"state","--json"]))
+              for p in lib.rglob("*.s2arm"):
+                  img=p.with_suffix(".img")
+                  if not state.get("busy") and not state.get("phoneBusy") and p.stat().st_size>0 and img.is_file() and img.stat().st_size>0:
+                      with open(os.environ["GITHUB_ENV"],"a") as f:
+                          f.write(f"S2ARM_PACKAGE={p}\nS2ARM_IMAGE={img}\n")
+                      print("Both export files exist.")
+                      raise SystemExit(0)
+              if i%6==0:
+                  print("Waiting for export.")
+          raise SystemExit("Export not confirmed.")
+          PY
+      - name: Encrypt and prepare private exports
+        shell: bash
+        env:
+          EXPORT_PASSWORD: ${{ secrets.EXPORT_PASSWORD }}
+          DRIVE_FOLDER_URL: ${{ secrets.DRIVE_FOLDER_URL }}
+        run: |
+          set -euo pipefail
+          password="${EXPORT_PASSWORD:-$DRIVE_FOLDER_URL}"
+          test -n "$password"
+          if ! command -v 7zz >/dev/null; then brew install sevenzip; fi
+          out="$S2ARM_ROOT/encrypted"
+          mkdir -p "$out"
+          (cd "$(dirname "$S2ARM_PACKAGE")"; 7zz a -t7z -mhe=on -mx=0 "-p$password" "$out/HogwartsLegacy-S2Arm.7z" "$(basename "$S2ARM_PACKAGE")" >/dev/null)
+          (cd "$(dirname "$S2ARM_IMAGE")"; 7zz a -t7z -mhe=on -mx=0 "-p$password" "$out/HogwartsLegacy-Image.7z" "$(basename "$S2ARM_IMAGE")" >/dev/null)
+          echo "S2ARM_OUTPUT=$out" >> "$GITHUB_ENV"
+      - name: Upload encrypted S2Arm export
+        uses: actions/upload-artifact@v4
+        with:
+          name: HogwartsLegacy-S2Arm-mac-encrypted
+          path: ${{ env.S2ARM_OUTPUT }}/HogwartsLegacy-S2Arm.7z
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload encrypted resource image
+        uses: actions/upload-artifact@v4
+        with:
+          name: HogwartsLegacy-S2Arm-mac-image-encrypted
+          path: ${{ env.S2ARM_OUTPUT }}/HogwartsLegacy-Image.7z
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
