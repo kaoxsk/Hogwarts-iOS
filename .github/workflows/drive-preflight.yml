@@ -1,6 +1,9 @@
 name: Drive access preflight
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/drive-preflight.yml'
 permissions:
   contents: read
 jobs:
