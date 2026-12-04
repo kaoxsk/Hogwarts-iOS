@@ -1,0 +1,45 @@
+name: Restart queued S2Arm macOS run
+on:
+  push:
+    paths:
+      - '.github/workflows/restart-s2arm-47377643532.yml'
+permissions:
+  actions: write
+  contents: read
+jobs:
+  restart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Cancel and retry only the specified S2Arm run
+        shell: bash
+        run: |
+          set -euo pipefail
+          run=47377643532
+          endpoint="repos/$GITHUB_REPOSITORY/actions/runs/$run"
+          snapshot=$(gh api "$endpoint")
+          jq -e '.id == 47377643532 and .workflow_id == 441122883 and .path == ".github/workflows/s2arm-macos.yml" and .head_branch == "main"' <<< "$snapshot" >/dev/null
+          status=$(jq -r '.status' <<< "$snapshot")
+          if [[ "$status" != queued ]]; then
+            echo "Target is now $status; leaving it untouched."
+            exit 0
+          fi
+          gh api --method POST "$endpoint/cancel" --silent
+          for i in $(seq 1 36); do
+            snapshot=$(gh api "$endpoint")
+            status=$(jq -r '.status' <<< "$snapshot")
+            if [[ "$status" == completed ]]; then
+              if [[ $(jq -r '.conclusion' <<< "$snapshot") != cancelled ]]; then
+                echo 'Target completed without cancellation; no retry requested.'
+                exit 0
+              fi
+              gh api --method POST "$endpoint/rerun" --silent
+              echo 'S2Arm rerun requested successfully.'
+              exit 0
+            fi
+            sleep 5
+          done
+          echo 'Cancellation not confirmed; no duplicate run started.'
+          exit 1
