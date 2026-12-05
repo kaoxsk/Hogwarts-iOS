@@ -168,6 +168,18 @@ jobs:
           print("All six game packages and one key file validated; ZIP removed.",flush=True)
           PY
           df -h "$ROOT"
+      - name: Check free disk before recompilation
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h "$ROOT"
+          python3 - <<'PY'
+          import os, shutil
+          free=shutil.disk_usage(os.environ["ROOT"]).free/2**30
+          print(f"Precompile free disk: {free:.2f} GiB; minimum: 40 GiB",flush=True)
+          if free < 40:
+              raise SystemExit("Insufficient free disk for safe recompilation; stopping before shader compilation.")
+          PY
       - name: Recompile Hogwarts Legacy 1.0.5
         shell: bash
         run: |
