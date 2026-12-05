@@ -35,6 +35,23 @@ jobs:
               sudo rm -rf "$app"
             fi
           done
+          # Reclaim optional simulator runtimes and SDKs on this disposable runner.
+          xcrun simctl delete all || true
+          xcrun simctl runtime list || true
+          for target in /Library/Developer/CoreSimulator/Volumes /Library/Developer/CoreSimulator/Images; do
+            if [ -d "$target" ]; then
+              sudo du -sh "$target" || true
+            fi
+          done
+          # Remove optional development distributions, not the active Xcode or Homebrew.
+          for target in /Applications/Android\ Studio.app /usr/local/lib/android/sdk /opt/homebrew/share/android-sdk /usr/local/share/dotnet /opt/hostedtoolcache/CodeQL; do
+            if [ -d "$target" ] && [ ! -L "$target" ]; then
+              sudo du -sh "$target" || true
+              sudo rm -rf "$target"
+            fi
+          done
+          xcrun simctl runtime delete all || true
+          df -h "$ROOT"
           xcrun --sdk iphoneos --show-sdk-version
           if ! xcrun -sdk iphoneos metal --version; then
             xcodebuild -downloadComponent MetalToolchain
