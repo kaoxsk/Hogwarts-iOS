@@ -224,13 +224,61 @@ jobs:
           "$ctl" build "$gid" ios > "$root/build-start.log" 2>&1 || { echo 'Build start failed'; exit 1; }
           "$ctl" wait "$gid" --op ipa --timeout 18000 > "$root/build.log" 2>&1 &
           waiter=$!
+          started=$SECONDS
+          previous=""
+          changed=$SECONDS
           while kill -0 "$waiter" 2>/dev/null; do
-            sleep 20
             if "$ctl" state --json > "$root/state.json"; then
-              jq -r --arg gid "$gid" '[.tasks[] | select(.gameId == $gid and .operation == "ipa")] | last // {} | "Build status: \(.state // "starting") \(.done // 0)/\(.total // 0)"' "$root/state.json"
+              progress=$(jq -r --arg gid "$gid" '[.tasks[] | select(.gameId == $gid and .operation == "ipa")] | last // {} | "\(.state // "starting") \(.done // 0)/\(.total // 0)"' "$root/state.json")
+              if [ "$progress" != "$previous" ]; then
+                changed=$SECONDS
+                previous="$progress"
+              fi
+              echo "Build status: $progress; unchanged for $((SECONDS-changed))s"
+            else
+              echo "Build status temporarily unavailable"
             fi
+            python3 - "$((SECONDS-started))" <<'PY'
+          import os, sys, shutil, subprocess
+          root=os.environ["S2ARM_ROOT"]
+          free=shutil.disk_usage(root).free/2**30
+          try:
+              rows=subprocess.check_output(["ps","-axo","pid=,ppid=,%cpu=,rss=,comm="],text=True).splitlines()
+              entries=[]
+              for row in rows:
+                  f=row.split(None,4)
+                  if len(f)!=5: continue
+                  try: entries.append((int(f[0]),int(f[1]),float(f[2]),int(f[3]),f[4]))
+                  except ValueError: continue
+              seeds={p for p,pp,c,r,n in entries if "s2arm" in n.lower()}
+              selected=set(seeds)
+              while True:
+                  new=selected|{p for p,pp,c,r,n in entries if pp in selected}
+                  if new==selected: break
+                  selected=new
+              group=[e for e in entries if e[0] in selected]
+              metal=sum(any(k in e[4].lower() for k in ("metal","clang","swiftc","xcodebuild","air-lld")) for e in group)
+              print(f"Heartbeat: {sys.argv[1]}s; processes={len(group)}; CPU={sum(e[2] for e in group):.1f}%; summed RSS={sum(e[3] for e in group)/1048576:.2f} GiB; Metal/compiler processes={metal}; free disk={free:.1f} GiB",flush=True)
+          except (OSError,subprocess.SubprocessError):
+              print(f"Heartbeat: {sys.argv[1]}s; process metrics unavailable; free disk={free:.1f} GiB",flush=True)
+          PY
+            sleep 30
           done
-          wait "$waiter" || { echo 'S2Arm build failed'; exit 1; }
+          if wait "$waiter"; then
+            echo "S2Arm build waiter completed successfully."
+          else
+            rc=$?
+            echo "S2Arm build waiter failed: exit code $rc; elapsed $((SECONDS-started))s."
+            if [ -f "$root/build.log" ]; then
+              python3 - "$root/build.log" <<'PY'
+          import sys,re
+          data=open(sys.argv[1],errors="replace").read().lower()
+          for pattern,label in [(r"timed? out|timeout|deadline exceeded","timeout mentioned"),(r"no space left|disk full|enospc","disk-space error mentioned"),(r"out of memory|allocation failed","memory error mentioned"),(r"shader.*(?:failed|error)","shader error mentioned"),(r"cancelled|canceled","cancellation mentioned")]:
+              if re.search(pattern,data): print("Diagnostic: "+label)
+          PY
+            fi
+            exit "$rc"
+          fi
           "$ctl" selfsign "$gid" > "$root/selfsign.log" 2>&1 || { echo 'Export start failed'; exit 1; }
           echo 'Export requested.'
           python3 - <<'PY'
