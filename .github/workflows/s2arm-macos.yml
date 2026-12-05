@@ -222,7 +222,7 @@ jobs:
           gid=$(jq -er '[.games[] | select((.id|ascii_upcase) == "0100F7E00C70E000" or (.name|test("Hogwarts Legacy";"i"))) | select(.buildable == true)] | select(length == 1) | .[0].id' "$root/state.json")
           echo 'Game imported and marked buildable.'
           "$ctl" build "$gid" ios > "$root/build-start.log" 2>&1 || { echo 'Build start failed'; exit 1; }
-          "$ctl" wait "$gid" --op ipa --timeout 18000 > "$root/build.log" 2>&1 &
+          "$ctl" wait "$gid" --op ipa --timeout 21600 > "$root/build.log" 2>&1 &
           waiter=$!
           started=$SECONDS
           previous=""
